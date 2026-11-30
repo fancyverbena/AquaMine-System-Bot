@@ -53,6 +53,7 @@ class Bot(commands.Bot):
             "cogs.weekly",
             "cogs.tempvc",
             "cogs.stats",
+            "cogs.purge",
             "cogs.help",
         ):
             await self.load_extension(extension)
