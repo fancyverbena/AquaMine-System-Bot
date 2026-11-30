@@ -95,6 +95,12 @@ from cogs.stats import (  # noqa: E402
     should_post_stats,
     summarize,
 )
+from cogs.purge import (  # noqa: E402
+    MAX_PURGE_COUNT,
+    MIN_PURGE_COUNT,
+    make_purge_check,
+    validate_purge_count,
+)
 
 
 class TestLevelMath(unittest.TestCase):
@@ -2824,6 +2830,50 @@ class TestStatsSettings(unittest.TestCase):
     def test_last_week_corrupt_fallback(self):
         settings.set_value(1, settings.STATS_LAST_WEEK, 20261123)
         self.assertEqual(settings.get_stats_last_week(1), "")
+
+
+class TestPurgeCount(unittest.TestCase):
+    def test_valid_counts(self):
+        self.assertIsNone(validate_purge_count(MIN_PURGE_COUNT))
+        self.assertIsNone(validate_purge_count(10))
+        self.assertIsNone(validate_purge_count(MAX_PURGE_COUNT))
+
+    def test_out_of_range(self):
+        self.assertIsNotNone(validate_purge_count(0))
+        self.assertIsNotNone(validate_purge_count(-5))
+        self.assertIsNotNone(validate_purge_count(MAX_PURGE_COUNT + 1))
+
+    def test_non_int(self):
+        self.assertIsNotNone(validate_purge_count("10"))
+        self.assertIsNotNone(validate_purge_count(True))
+        self.assertIsNotNone(validate_purge_count(None))
+
+
+class _FakeAuthor:
+    def __init__(self, user_id):
+        self.id = user_id
+
+
+class _FakeMessage:
+    def __init__(self, user_id, pinned=False):
+        self.author = _FakeAuthor(user_id)
+        self.pinned = pinned
+
+
+class TestPurgeCheck(unittest.TestCase):
+    def test_no_user_targets_everyone_unpinned(self):
+        check = make_purge_check()
+        self.assertTrue(check(_FakeMessage(1)))
+        self.assertTrue(check(_FakeMessage(2)))
+
+    def test_pinned_always_excluded(self):
+        self.assertFalse(make_purge_check()(_FakeMessage(1, pinned=True)))
+        self.assertFalse(make_purge_check(1)(_FakeMessage(1, pinned=True)))
+
+    def test_user_filter(self):
+        check = make_purge_check(42)
+        self.assertTrue(check(_FakeMessage(42)))
+        self.assertFalse(check(_FakeMessage(43)))
 
 
 if __name__ == "__main__":
