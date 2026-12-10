@@ -7,10 +7,15 @@
   - Discord 招待リンク (設定で無効化可能)
   - 新規メンバーのリンク投稿 (参加から設定日数の間は http(s) リンク不可)
 
-違反すると発言を削除して違反履歴 (DB) に記録し、直近30日の違反回数に
-応じて段階的に処罰する: 10回目まで=警告のみ、11回目=タイムアウト10分、
-12回目=キック、13回目以降=BAN。管理者・manage_messages 権限持ち・サーバーオーナーと
-対象外チャンネルは処罰しない。
+違反すると違反履歴 (DB) に記録し、通常は発言を削除したうえで、直近30日の
+違反回数に応じて段階的に処罰する: 10回目まで=警告のみ、11回目=タイムアウト10分、
+12回目=キック、13回目以降=BAN。サーバーオーナー・管理者・manage_messages
+権限持ちも検知対象だが、処罰は常に警告のみで発言は削除しない。
+対象外チャンネルでは検知しない。
+
+実際に処罰を適用できた場合は、処罰ログとは別に、設定した専用チャンネルへ
+固定デザインの Embed でお知らせも投稿できる。既定ではタイムアウト以上の
+処罰だけを対象にする。
 
 既定では無効。設定を済ませてから /automod toggle で有効化する。
 """
@@ -59,6 +64,35 @@ PUNISHMENT_LABELS = {
     "ban": "BAN",
 }
 
+# 処罰レベルの軽い順 (お知らせ対象の下限判定に使う)
+PUNISHMENT_ORDER = {
+    "warn": 0,
+    "timeout": 1,
+    "kick": 2,
+    "ban": 3,
+}
+
+ANNOUNCE_MIN_LABELS = {
+    "warn": "警告から",
+    "timeout": "タイムアウト以上",
+    "kick": "キック以上",
+    "ban": "BANのみ",
+}
+
+# お知らせ Embed の重大度カラー (warn と ban は専用の色を使う)
+COLOR_ANNOUNCE_WARN = discord.Color.yellow()
+COLOR_ANNOUNCE_BAN = discord.Color.dark_red()
+
+ANNOUNCE_COLORS = {
+    "warn": COLOR_ANNOUNCE_WARN,
+    "timeout": COLOR_WARN,
+    "kick": COLOR_DANGER,
+    "ban": COLOR_ANNOUNCE_BAN,
+}
+
+ANNOUNCE_TITLE = "⚠️ 処罰のお知らせ"
+ANNOUNCE_FOOTER = "ルール遵守にご協力ください。"
+
 # 招待リンクのパターン (スラッシュまで含む形だけを対象にする)
 INVITE_PATTERNS = (
     (re.compile(r"discord\.gg/", re.IGNORECASE), "discord.gg"),
@@ -89,6 +123,72 @@ def punishment_for_count(count: int) -> str:
     if count == 12:
         return "kick"
     return "ban"
+
+
+def effective_punishment(punishment, privileged) -> str:
+    """特権メンバー向けに処罰を警告へ上限化する純粋関数。
+
+    サーバーオーナー・管理者・manage_messages 権限持ちは、違反回数に
+    かかわらず常に警告のみとする。通常メンバーは渡された処罰をそのまま
+    返す。
+    """
+    return "warn" if privileged else punishment
+
+
+def announce_embed_spec(
+    member_mention,
+    member_name,
+    member_id,
+    punishment,
+    reason,
+    detail,
+    count,
+) -> dict:
+    """処罰お知らせ Embed の内容を決める純粋関数。
+
+    discord.Embed に依存しない dict で返すことで、タイトル・色・
+    フィールド (名前、値、inline の順序)・フッターをそのまま
+    テストできるようにする。理由の詳細はコードブロックを使わず、
+    理由ラベルの後ろに括弧で続ける通常テキストにする。
+    """
+    reason_text = REASON_LABELS.get(reason, str(reason))
+    if detail:
+        reason_text += f"（{detail}）"
+    color = ANNOUNCE_COLORS.get(punishment, COLOR_WARN)
+    return {
+        "title": ANNOUNCE_TITLE,
+        "color": color.value,
+        "fields": [
+            (
+                "対象",
+                f"{member_mention} ({member_name})\nID: {member_id}",
+                False,
+            ),
+            (
+                "処罰",
+                PUNISHMENT_LABELS.get(punishment, str(punishment)),
+                False,
+            ),
+            ("理由", reason_text, False),
+            ("違反回数（直近30日）", f"{count} 回", True),
+            ("発動", "システム / AutoMod", True),
+        ],
+        "footer": ANNOUNCE_FOOTER,
+    }
+
+
+def should_announce(punishment, min_punishment) -> bool:
+    """処罰がお知らせ対象の下限以上かどうかを判定する純粋関数。
+
+    下限が未設定・不正な場合は、設定側のデフォルトと同じ timeout
+    として扱う。不明な処罰はお知らせしない。
+    """
+    if punishment not in PUNISHMENT_ORDER:
+        return False
+    minimum = PUNISHMENT_ORDER.get(
+        min_punishment, PUNISHMENT_ORDER[settings.DEFAULT_AUTOMOD_ANNOUNCE_MIN]
+    )
+    return PUNISHMENT_ORDER[punishment] >= minimum
 
 
 def spam_reason(events, now: float):
@@ -228,12 +328,14 @@ class AutoModCog(commands.Cog):
             return
         if not settings.get_automod_enabled(guild.id):
             return
-        # 免除: オーナー / 管理者 / メッセージ管理権限 / 対象外チャンネル
-        if member.id == guild.owner_id:
-            return
+        # 特権メンバーも検知するが、処罰は警告のみに上限化する。
+        # 対象外チャンネルだけは全員分を完全に免除する。
         permissions = member.guild_permissions
-        if permissions.administrator or permissions.manage_messages:
-            return
+        privileged = (
+            member.id == guild.owner_id
+            or permissions.administrator
+            or permissions.manage_messages
+        )
         if message.channel.id in settings.get_automod_exempt_channel_ids(
             guild.id
         ):
@@ -278,16 +380,19 @@ class AutoModCog(commands.Cog):
             return
         reason, detail = violation
 
-        # バースト抑制: 記録直後は削除だけして追加記録しない
+        # バースト抑制: 記録直後は追加記録しない。通常メンバーは削除だけ
+        # 行い、特権メンバーは発言を削除しない
         # (1回の連投で処罰が何段も進まないようにする)
         last = self._last_infraction_at.get(key, 0.0)
         if now - last < BURST_SUPPRESS_SECONDS:
-            await self._delete_quietly(message)
+            if not privileged:
+                await self._delete_quietly(message)
             return
 
         self._last_infraction_at[key] = now
         self._spam_buffers.pop(key, None)
-        await self._delete_quietly(message)
+        if not privileged:
+            await self._delete_quietly(message)
 
         count = (
             db.count_infractions(
@@ -295,11 +400,16 @@ class AutoModCog(commands.Cog):
             )
             + 1
         )
-        punishment = punishment_for_count(count)
+        punishment = effective_punishment(
+            punishment_for_count(count), privileged
+        )
         db.add_infraction(guild.id, member.id, reason, detail, punishment, now)
         applied, note = await self._apply_punishment(member, reason, punishment)
         await self._send_log(
             guild, member, reason, detail, punishment, count, applied, note
+        )
+        await self._send_announce(
+            guild, member, reason, detail, punishment, count, applied
         )
         await self._send_dm(guild, member, reason, detail, punishment)
 
@@ -375,6 +485,51 @@ class AutoModCog(commands.Cog):
         except discord.HTTPException:
             pass
 
+    async def _send_announce(
+        self, guild, member, reason, detail, punishment, count, applied
+    ):
+        """処罰ログとは別の専用チャンネルへ、公開用のお知らせを投稿する。
+
+        処罰を実際に適用できた場合だけ投稿し、失敗した処罰は知らせない。
+        設定した下限未満の処罰や、送信先が未設定・解決できない場合は
+        何もしない。
+        """
+        if not applied:
+            return
+        if not should_announce(
+            punishment, settings.get_automod_announce_min(guild.id)
+        ):
+            return
+        channel_id = settings.get_automod_announce_channel_id(guild.id)
+        if not channel_id:
+            return
+        channel = guild.get_channel(channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return
+        spec = announce_embed_spec(
+            member.mention,
+            str(member),
+            member.id,
+            punishment,
+            reason,
+            detail,
+            count,
+        )
+        embed = discord.Embed(
+            title=spec["title"], color=spec["color"]
+        )
+        for field_name, field_value, field_inline in spec["fields"]:
+            embed.add_field(
+                name=field_name, value=field_value, inline=field_inline
+            )
+        embed.set_thumbnail(url=member.display_avatar.url)
+        embed.set_footer(text=spec["footer"])
+        embed.timestamp = discord.utils.utcnow()
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException:
+            pass
+
     async def _send_dm(self, guild, member, reason, detail, punishment):
         text = (
             f"⚠️ {guild.name} で自動モデレーションにより "
@@ -444,6 +599,11 @@ class AutoModCog(commands.Cog):
         limit = settings.get_automod_mention_limit(gid)
         log_id = settings.get_automod_log_channel_id(gid)
         log_channel = guild.get_channel(log_id) if log_id else None
+        announce_id = settings.get_automod_announce_channel_id(gid)
+        announce_channel = (
+            guild.get_channel(announce_id) if announce_id else None
+        )
+        announce_min = settings.get_automod_announce_min(gid)
         lines = [
             f"状態: {'**有効**' if settings.get_automod_enabled(gid) else '**無効**'}",
             f"NGワード: {len(settings.get_automod_ngwords(gid))} 件",
@@ -458,6 +618,10 @@ class AutoModCog(commands.Cog):
             ),
             "ログチャンネル: "
             + (log_channel.mention if log_channel else "未設定"),
+            "お知らせチャンネル: "
+            + (announce_channel.mention if announce_channel else "未設定"),
+            "お知らせ対象: "
+            + ANNOUNCE_MIN_LABELS.get(announce_min, announce_min),
             "対象外チャンネル: "
             f"{len(settings.get_automod_exempt_channel_ids(gid))} 件",
             "宣伝許可チャンネル: "
@@ -570,6 +734,60 @@ class AutoModCog(commands.Cog):
         )
         await interaction.response.send_message(
             f"✅ 処罰ログの送信先を {channel.mention} に設定しました。",
+            ephemeral=True,
+        )
+
+    @automod_group.command(
+        name="announce-channel",
+        description="処罰のお知らせを送る専用チャンネルを設定します",
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.describe(channel="処罰のお知らせの送信先チャンネル")
+    async def automod_announce_channel(
+        self, interaction: discord.Interaction, channel: discord.TextChannel
+    ):
+        if not self._guard_admin_guild(interaction):
+            await self._reject(interaction)
+            return
+        settings.set_value(
+            interaction.guild.id,
+            settings.AUTOMOD_ANNOUNCE_CHANNEL_ID,
+            channel.id,
+        )
+        await interaction.response.send_message(
+            f"✅ 処罰のお知らせの送信先を {channel.mention} に設定しました。",
+            ephemeral=True,
+        )
+
+    @automod_group.command(
+        name="announce-min",
+        description="お知らせ対象にする最低の処罰レベルを設定します",
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.describe(level="お知らせする最低の処罰レベル")
+    @app_commands.choices(
+        level=[
+            app_commands.Choice(name="警告から", value="warn"),
+            app_commands.Choice(name="タイムアウト以上", value="timeout"),
+            app_commands.Choice(name="キック以上", value="kick"),
+            app_commands.Choice(name="BANのみ", value="ban"),
+        ]
+    )
+    async def automod_announce_min(
+        self, interaction: discord.Interaction, level: str
+    ):
+        if not self._guard_admin_guild(interaction):
+            await self._reject(interaction)
+            return
+        if level not in PUNISHMENT_ORDER:
+            await reply_error(interaction, "処罰レベルの指定が正しくありません。")
+            return
+        settings.set_value(
+            interaction.guild.id, settings.AUTOMOD_ANNOUNCE_MIN, level
+        )
+        await interaction.response.send_message(
+            "✅ 処罰のお知らせ対象を "
+            f"**{ANNOUNCE_MIN_LABELS[level]}** に設定しました。",
             ephemeral=True,
         )
 

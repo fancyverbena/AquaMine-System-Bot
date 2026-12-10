@@ -13,15 +13,26 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app import settings  # noqa: E402
 from app.db import Database, next_vote  # noqa: E402
-from app.ui import progress_bar, sanitize_channel_part  # noqa: E402
+from app.ui import (  # noqa: E402
+    COLOR_DANGER,
+    COLOR_WARN,
+    progress_bar,
+    sanitize_channel_part,
+)
 from cogs.automod import (  # noqa: E402
+    COLOR_ANNOUNCE_BAN,
+    COLOR_ANNOUNCE_WARN,
+    PUNISHMENT_LABELS,
+    announce_embed_spec,
     contains_link,
     content_violation,
+    effective_punishment,
     find_invite,
     find_ngword,
     is_link_restricted,
     link_restriction_violation,
     punishment_for_count,
+    should_announce,
     spam_reason,
 )
 from cogs.leveling import (  # noqa: E402
@@ -394,6 +405,20 @@ class TestAutomodPunishment(unittest.TestCase):
         self.assertEqual(punishment_for_count(12), "kick")
         self.assertEqual(punishment_for_count(13), "ban")
         self.assertEqual(punishment_for_count(30), "ban")
+
+    def test_privileged_punishment_is_capped_at_warn(self):
+        for punishment in ("warn", "timeout", "kick", "ban"):
+            with self.subTest(punishment=punishment):
+                self.assertEqual(
+                    effective_punishment(punishment, True), "warn"
+                )
+
+    def test_regular_punishment_passes_through(self):
+        for punishment in ("warn", "timeout", "kick", "ban"):
+            with self.subTest(punishment=punishment):
+                self.assertEqual(
+                    effective_punishment(punishment, False), punishment
+                )
 
 
 class TestAutomodSpam(unittest.TestCase):
@@ -2273,6 +2298,151 @@ class TestAutomodLinkRestrictSettings(unittest.TestCase):
     def test_corrupt_fallback(self):
         settings.set_value(1, settings.AUTOMOD_LINK_RESTRICT_DAYS, "abc")
         self.assertEqual(settings.get_automod_link_restrict_days(1), 7)
+
+
+class TestAnnounceEmbedSpec(unittest.TestCase):
+    def _spec(self, **overrides):
+        values = {
+            "member_mention": "<@123>",
+            "member_name": "testuser",
+            "member_id": 123,
+            "punishment": "timeout",
+            "reason": "ngword",
+            "detail": "対象ワード",
+            "count": 11,
+        }
+        values.update(overrides)
+        return announce_embed_spec(**values)
+
+    def test_title_and_footer(self):
+        spec = self._spec()
+        self.assertEqual(spec["title"], "⚠️ 処罰のお知らせ")
+        self.assertEqual(spec["footer"], "ルール遵守にご協力ください。")
+
+    def test_fields_in_order(self):
+        spec = self._spec()
+        self.assertEqual(
+            spec["fields"],
+            [
+                ("対象", "<@123> (testuser)\nID: 123", False),
+                ("処罰", "タイムアウト（10分）", False),
+                ("理由", "NGワード（対象ワード）", False),
+                ("違反回数（直近30日）", "11 回", True),
+                ("発動", "システム / AutoMod", True),
+            ],
+        )
+
+    def test_punishment_label_present_for_each_punishment(self):
+        for punishment, label in PUNISHMENT_LABELS.items():
+            with self.subTest(punishment=punishment):
+                spec = self._spec(punishment=punishment)
+                self.assertEqual(spec["fields"][1], ("処罰", label, False))
+
+    def test_reason_without_detail_is_label_only(self):
+        spec = self._spec(detail="")
+        self.assertEqual(spec["fields"][2], ("理由", "NGワード", False))
+        spec = self._spec(detail=None)
+        self.assertEqual(spec["fields"][2], ("理由", "NGワード", False))
+
+    def test_reason_is_plain_text_without_backticks(self):
+        spec = self._spec()
+        for _name, value, _inline in spec["fields"]:
+            self.assertNotIn("`", value)
+
+    def test_count_formatting(self):
+        self.assertEqual(
+            self._spec(count=1)["fields"][3],
+            ("違反回数（直近30日）", "1 回", True),
+        )
+        self.assertEqual(
+            self._spec(count=13)["fields"][3],
+            ("違反回数（直近30日）", "13 回", True),
+        )
+
+    def test_color_per_punishment(self):
+        expected = {
+            "warn": COLOR_ANNOUNCE_WARN.value,
+            "timeout": COLOR_WARN.value,
+            "kick": COLOR_DANGER.value,
+            "ban": COLOR_ANNOUNCE_BAN.value,
+        }
+        for punishment, color in expected.items():
+            with self.subTest(punishment=punishment):
+                self.assertEqual(
+                    self._spec(punishment=punishment)["color"], color
+                )
+        self.assertEqual(len(set(expected.values())), 4)
+
+
+class TestShouldAnnounce(unittest.TestCase):
+    def test_warn_minimum_announces_every_punishment(self):
+        for punishment in ("warn", "timeout", "kick", "ban"):
+            with self.subTest(punishment=punishment):
+                self.assertTrue(should_announce(punishment, "warn"))
+
+    def test_timeout_minimum(self):
+        self.assertFalse(should_announce("warn", "timeout"))
+        for punishment in ("timeout", "kick", "ban"):
+            with self.subTest(punishment=punishment):
+                self.assertTrue(should_announce(punishment, "timeout"))
+
+    def test_kick_minimum(self):
+        for punishment in ("warn", "timeout"):
+            with self.subTest(punishment=punishment):
+                self.assertFalse(should_announce(punishment, "kick"))
+        for punishment in ("kick", "ban"):
+            with self.subTest(punishment=punishment):
+                self.assertTrue(should_announce(punishment, "kick"))
+
+    def test_ban_minimum(self):
+        for punishment in ("warn", "timeout", "kick"):
+            with self.subTest(punishment=punishment):
+                self.assertFalse(should_announce(punishment, "ban"))
+        self.assertTrue(should_announce("ban", "ban"))
+
+    def test_unknown_punishment_never_announced(self):
+        self.assertFalse(should_announce("unknown", "warn"))
+
+    def test_unknown_minimum_falls_back_to_timeout(self):
+        self.assertFalse(should_announce("warn", "unknown"))
+        self.assertTrue(should_announce("timeout", "unknown"))
+
+
+class TestAutomodAnnounceSettings(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._orig_db = settings.db
+        settings.db = Database(os.path.join(self.tmp.name, "test.db"))
+
+    def tearDown(self):
+        settings.db = self._orig_db
+        self.tmp.cleanup()
+
+    def test_announce_channel_default_and_round_trip(self):
+        self.assertEqual(settings.get_automod_announce_channel_id(1), 0)
+        settings.set_value(1, settings.AUTOMOD_ANNOUNCE_CHANNEL_ID, 555)
+        self.assertEqual(settings.get_automod_announce_channel_id(1), 555)
+        self.assertEqual(settings.get_automod_announce_channel_id(2), 0)
+
+    def test_announce_channel_corrupt_fallback(self):
+        settings.set_value(1, settings.AUTOMOD_ANNOUNCE_CHANNEL_ID, "abc")
+        self.assertEqual(settings.get_automod_announce_channel_id(1), 0)
+        settings.set_value(1, settings.AUTOMOD_ANNOUNCE_CHANNEL_ID, -3)
+        self.assertEqual(settings.get_automod_announce_channel_id(1), 0)
+
+    def test_announce_min_default_and_round_trip(self):
+        self.assertEqual(settings.get_automod_announce_min(1), "timeout")
+        for level in ("warn", "timeout", "kick", "ban"):
+            with self.subTest(level=level):
+                settings.set_value(1, settings.AUTOMOD_ANNOUNCE_MIN, level)
+                self.assertEqual(settings.get_automod_announce_min(1), level)
+        self.assertEqual(settings.get_automod_announce_min(2), "timeout")
+
+    def test_announce_min_corrupt_fallback(self):
+        settings.set_value(1, settings.AUTOMOD_ANNOUNCE_MIN, "unknown")
+        self.assertEqual(settings.get_automod_announce_min(1), "timeout")
+        settings.set_value(1, settings.AUTOMOD_ANNOUNCE_MIN, 123)
+        self.assertEqual(settings.get_automod_announce_min(1), "timeout")
 
 
 def _jst(year, month, day, hour=0, minute=0):

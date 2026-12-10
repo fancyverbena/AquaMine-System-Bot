@@ -20,6 +20,8 @@ VC_XP_PER_MINUTE = "vc_xp_per_minute"
 AUTOMOD_ENABLED = "automod_enabled"
 AUTOMOD_NGWORDS = "automod_ngwords"
 AUTOMOD_LOG_CHANNEL_ID = "automod_log_channel_id"
+AUTOMOD_ANNOUNCE_CHANNEL_ID = "automod_announce_channel_id"
+AUTOMOD_ANNOUNCE_MIN = "automod_announce_min"
 AUTOMOD_MENTION_LIMIT = "automod_mention_limit"
 AUTOMOD_INVITES_ENABLED = "automod_invites_enabled"
 AUTOMOD_LINK_RESTRICT_DAYS = "automod_link_restrict_days"
@@ -64,6 +66,8 @@ DEFAULT_VC_XP_PER_MINUTE = 2
 VC_XP_HARD_MAX = 1000
 
 # 自動モデレーション設定のデフォルトと許容範囲
+AUTOMOD_ANNOUNCE_MIN_LEVELS = ("warn", "timeout", "kick", "ban")
+DEFAULT_AUTOMOD_ANNOUNCE_MIN = "timeout"
 DEFAULT_AUTOMOD_MENTION_LIMIT = 5
 MENTION_LIMIT_HARD_MAX = 50
 DEFAULT_AUTOMOD_LINK_RESTRICT_DAYS = 7
@@ -190,6 +194,22 @@ def automod_ngwords_customized(guild_id: int) -> bool:
 def get_automod_log_channel_id(guild_id: int) -> int:
     value = _get_int(guild_id, AUTOMOD_LOG_CHANNEL_ID, 0)
     return value if value > 0 else 0
+
+
+def get_automod_announce_channel_id(guild_id: int) -> int:
+    """処罰のお知らせを投稿する専用チャンネル ID (0 は未設定)。"""
+    value = _get_int(guild_id, AUTOMOD_ANNOUNCE_CHANNEL_ID, 0)
+    return value if value > 0 else 0
+
+
+def get_automod_announce_min(guild_id: int) -> str:
+    """お知らせ対象にする最低の処罰レベル (未設定・壊れた値は timeout)。"""
+    value = get(
+        guild_id, AUTOMOD_ANNOUNCE_MIN, DEFAULT_AUTOMOD_ANNOUNCE_MIN
+    )
+    if value in AUTOMOD_ANNOUNCE_MIN_LEVELS:
+        return value
+    return DEFAULT_AUTOMOD_ANNOUNCE_MIN
 
 
 def get_automod_mention_limit(guild_id: int) -> int:

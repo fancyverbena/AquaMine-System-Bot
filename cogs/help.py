@@ -50,7 +50,8 @@ class HelpCog(commands.Cog):
                     "**/settings**: 現在の設定の一覧。\n"
                     "**/level set-role / remove-role**: レベル到達で付与するロール（種別で発言/VCを個別に設定）。\n"
                     "**/level give-xp / reset**: メンバーのXP調整とリセット。\n"
-                    "**/purge**: 直近のメッセージを一括削除（メッセージ管理権限、ピン留めは対象外）。"
+                    "**/purge**: 直近のメッセージを一括削除（メッセージ管理権限、ピン留めは対象外）。\n"
+                    "**/automod announce-***: 処罰のお知らせ先・対象レベルを設定。"
                 ),
                 inline=False,
             )
