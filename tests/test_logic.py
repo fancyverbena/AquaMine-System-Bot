@@ -22,7 +22,10 @@ from app.ui import (  # noqa: E402
 from cogs.automod import (  # noqa: E402
     COLOR_ANNOUNCE_BAN,
     COLOR_ANNOUNCE_WARN,
+    MANUAL_REASON_KEYS,
+    MOD_REASON_MAX_LENGTH,
     PUNISHMENT_LABELS,
+    REASON_LABELS,
     announce_embed_spec,
     contains_link,
     content_violation,
@@ -30,11 +33,17 @@ from cogs.automod import (  # noqa: E402
     effective_punishment,
     find_invite,
     find_ngword,
+    format_duration_ja,
     is_link_restricted,
     link_restriction_violation,
+    manual_punishment_label,
+    manual_target_error,
+    parse_mod_reason,
+    parse_user_id,
     punishment_for_count,
     should_announce,
     spam_reason,
+    validate_mod_timeout_seconds,
 )
 from cogs.leveling import (  # noqa: E402
     RECENT_CONTENT_HASH_LIMIT,
@@ -3134,6 +3143,210 @@ class TestPurgeCheck(unittest.TestCase):
         check = make_purge_check(42)
         self.assertTrue(check(_FakeMessage(42)))
         self.assertFalse(check(_FakeMessage(43)))
+
+
+class TestManualTargetError(unittest.TestCase):
+    # executor=10, bot=99, owner=1 を基本形にする
+    def _error(self, **overrides):
+        values = {
+            "executor_id": 10,
+            "target_id": 20,
+            "bot_id": 99,
+            "owner_id": 1,
+            "executor_top_role_position": 5,
+            "target_top_role_position": 3,
+        }
+        values.update(overrides)
+        return manual_target_error(**values)
+
+    def test_lower_role_target_is_allowed(self):
+        self.assertIsNone(self._error())
+
+    def test_self_target_is_rejected(self):
+        self.assertIsNotNone(self._error(target_id=10))
+
+    def test_bot_target_is_rejected(self):
+        self.assertIsNotNone(self._error(target_id=99))
+
+    def test_owner_target_is_rejected(self):
+        self.assertIsNotNone(
+            self._error(target_id=1, target_top_role_position=100)
+        )
+
+    def test_equal_role_is_rejected(self):
+        self.assertIsNotNone(self._error(target_top_role_position=5))
+
+    def test_higher_role_is_rejected(self):
+        self.assertIsNotNone(self._error(target_top_role_position=6))
+
+    def test_owner_executor_bypasses_hierarchy(self):
+        self.assertIsNone(
+            self._error(
+                executor_id=1,
+                executor_top_role_position=0,
+                target_top_role_position=100,
+            )
+        )
+
+    def test_owner_executor_still_cannot_target_self_or_bot(self):
+        self.assertIsNotNone(self._error(executor_id=1, target_id=1))
+        self.assertIsNotNone(self._error(executor_id=1, target_id=99))
+
+
+class TestModTimeoutValidation(unittest.TestCase):
+    def test_unparseable_duration_is_rejected(self):
+        self.assertIsNotNone(validate_mod_timeout_seconds(None))
+        self.assertIsNotNone(
+            validate_mod_timeout_seconds(parse_duration("abc"))
+        )
+        self.assertIsNotNone(
+            validate_mod_timeout_seconds(parse_duration("31d"))
+        )
+
+    def test_below_one_minute_is_rejected(self):
+        self.assertIsNotNone(validate_mod_timeout_seconds(59))
+        self.assertIsNotNone(
+            validate_mod_timeout_seconds(parse_duration("30s"))
+        )
+
+    def test_valid_durations(self):
+        for text in ("1m", "10m", "2h", "1d", "28d"):
+            with self.subTest(text=text):
+                self.assertIsNone(
+                    validate_mod_timeout_seconds(parse_duration(text))
+                )
+        self.assertIsNone(validate_mod_timeout_seconds(60))
+        self.assertIsNone(validate_mod_timeout_seconds(28 * 24 * 3600))
+
+    def test_above_28_days_is_rejected(self):
+        self.assertIsNotNone(
+            validate_mod_timeout_seconds(28 * 24 * 3600 + 1)
+        )
+        self.assertIsNotNone(
+            validate_mod_timeout_seconds(parse_duration("29d"))
+        )
+
+
+class TestParseModReason(unittest.TestCase):
+    def test_missing_reason_defaults(self):
+        self.assertEqual(parse_mod_reason(None), ("理由未指定", None))
+        self.assertEqual(parse_mod_reason(""), ("理由未指定", None))
+        self.assertEqual(parse_mod_reason("   "), ("理由未指定", None))
+
+    def test_reason_is_stripped(self):
+        self.assertEqual(
+            parse_mod_reason("  スパム行為のため  "),
+            ("スパム行為のため", None),
+        )
+
+    def test_reason_at_limit_is_accepted(self):
+        text = "あ" * MOD_REASON_MAX_LENGTH
+        self.assertEqual(parse_mod_reason(text), (text, None))
+
+    def test_reason_over_limit_is_rejected(self):
+        detail, error = parse_mod_reason("あ" * (MOD_REASON_MAX_LENGTH + 1))
+        self.assertIsNone(detail)
+        self.assertIsNotNone(error)
+
+
+class TestFormatDurationJa(unittest.TestCase):
+    def test_units(self):
+        self.assertEqual(format_duration_ja(60), "1分")
+        self.assertEqual(format_duration_ja(600), "10分")
+        self.assertEqual(format_duration_ja(3600), "1時間")
+        self.assertEqual(format_duration_ja(5400), "1時間30分")
+        self.assertEqual(format_duration_ja(86400), "1日")
+        self.assertEqual(format_duration_ja(28 * 86400), "28日")
+        self.assertEqual(format_duration_ja(90061), "1日1時間1分1秒")
+
+
+class TestManualPunishmentLabel(unittest.TestCase):
+    def test_timeout_label_uses_actual_duration(self):
+        self.assertEqual(
+            manual_punishment_label("timeout", 7200), "タイムアウト（2時間）"
+        )
+        self.assertEqual(
+            manual_punishment_label("timeout", 600), "タイムアウト（10分）"
+        )
+
+    def test_other_punishments_use_standard_labels(self):
+        for punishment in ("warn", "kick", "ban"):
+            with self.subTest(punishment=punishment):
+                self.assertEqual(
+                    manual_punishment_label(punishment),
+                    PUNISHMENT_LABELS[punishment],
+                )
+
+    def test_manual_reason_keys_have_labels(self):
+        self.assertEqual(
+            MANUAL_REASON_KEYS,
+            {
+                "warn": "manual_warn",
+                "timeout": "manual_timeout",
+                "kick": "manual_kick",
+                "ban": "manual_ban",
+            },
+        )
+        for key in MANUAL_REASON_KEYS.values():
+            self.assertIn(key, REASON_LABELS)
+
+
+class TestParseUserId(unittest.TestCase):
+    def test_plain_digits(self):
+        self.assertEqual(parse_user_id("123456789012345678"), 123456789012345678)
+        self.assertEqual(parse_user_id(" 42 "), 42)
+
+    def test_mention_format(self):
+        self.assertEqual(parse_user_id("<@42>"), 42)
+        self.assertEqual(parse_user_id("<@!42>"), 42)
+
+    def test_invalid(self):
+        for text in ("", "abc", "12a34", "<@&42>", "0", "-1", None, 42):
+            with self.subTest(text=text):
+                self.assertIsNone(parse_user_id(text))
+
+
+class TestAnnounceEmbedSpecManual(unittest.TestCase):
+    def _spec(self, **overrides):
+        values = {
+            "member_mention": "<@123>",
+            "member_name": "testuser",
+            "member_id": 123,
+            "punishment": "timeout",
+            "reason": "manual_timeout",
+            "detail": "スパム行為のため",
+            "count": 3,
+        }
+        values.update(overrides)
+        return announce_embed_spec(**values)
+
+    def test_default_actor_is_automod(self):
+        self.assertEqual(
+            self._spec()["fields"][4], ("発動", "システム / AutoMod", True)
+        )
+
+    def test_manual_actor_is_shown(self):
+        spec = self._spec(actor="<@999>（手動）")
+        self.assertEqual(
+            spec["fields"][4], ("発動", "<@999>（手動）", True)
+        )
+
+    def test_manual_reason_label_and_detail(self):
+        self.assertEqual(
+            self._spec()["fields"][2],
+            ("理由", "手動タイムアウト（スパム行為のため）", False),
+        )
+
+    def test_punishment_label_override(self):
+        spec = self._spec(punishment_label="タイムアウト（2時間）")
+        self.assertEqual(
+            spec["fields"][1], ("処罰", "タイムアウト（2時間）", False)
+        )
+
+    def test_punishment_label_defaults_to_standard(self):
+        self.assertEqual(
+            self._spec()["fields"][1], ("処罰", "タイムアウト（10分）", False)
+        )
 
 
 if __name__ == "__main__":
