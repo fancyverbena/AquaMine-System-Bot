@@ -507,6 +507,79 @@ class TestAutomodContentViolation(unittest.TestCase):
         result = content_violation("バカ discord.gg/abc", ["バカ"], 0, 5, True)
         self.assertEqual(result, ("ngword", "バカ"))
 
+    def test_long_message_boundary(self):
+        # 上限ちょうどはセーフ、1文字超えたら違反
+        self.assertIsNone(
+            content_violation(
+                "あ" * 1000, [], 0, 5, True, long_message_limit=1000
+            )
+        )
+        result = content_violation(
+            "あ" * 1001, [], 0, 5, True, long_message_limit=1000
+        )
+        self.assertEqual(
+            result, ("long_message", "1001文字（上限1000文字）")
+        )
+
+    def test_long_message_disabled(self):
+        # 上限 0 は検知無効 (どれだけ長くても素通り)
+        self.assertIsNone(
+            content_violation(
+                "あ" * 4000, [], 0, 5, True, long_message_limit=0
+            )
+        )
+        # 引数省略時も無効 (既存の呼び出し互換)
+        self.assertIsNone(content_violation("あ" * 4000, [], 0, 5, True))
+
+    def test_ngword_priority_over_long_message(self):
+        # 長文でも NG ワードがあればそちらを優先する
+        result = content_violation(
+            "バカ" + "あ" * 2000,
+            ["バカ"],
+            0,
+            5,
+            True,
+            long_message_limit=1000,
+        )
+        self.assertEqual(result, ("ngword", "バカ"))
+
+
+class TestAutomodLongMessageSettings(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._orig_db = settings.db
+        settings.db = Database(os.path.join(self.tmp.name, "test.db"))
+
+    def tearDown(self):
+        settings.db = self._orig_db
+        self.tmp.cleanup()
+
+    def test_default(self):
+        self.assertEqual(settings.get_automod_long_message_limit(1), 1000)
+
+    def test_round_trip(self):
+        settings.set_value(1, settings.AUTOMOD_LONG_MESSAGE_LIMIT, 500)
+        self.assertEqual(settings.get_automod_long_message_limit(1), 500)
+        # ギルドごとに独立
+        self.assertEqual(settings.get_automod_long_message_limit(2), 1000)
+
+    def test_zero_means_disabled(self):
+        settings.set_value(1, settings.AUTOMOD_LONG_MESSAGE_LIMIT, 0)
+        self.assertEqual(settings.get_automod_long_message_limit(1), 0)
+
+    def test_corrupt_fallback(self):
+        settings.set_value(1, settings.AUTOMOD_LONG_MESSAGE_LIMIT, "abc")
+        self.assertEqual(settings.get_automod_long_message_limit(1), 1000)
+
+    def test_out_of_range_fallback(self):
+        settings.set_value(1, settings.AUTOMOD_LONG_MESSAGE_LIMIT, 4001)
+        self.assertEqual(settings.get_automod_long_message_limit(1), 1000)
+        settings.set_value(1, settings.AUTOMOD_LONG_MESSAGE_LIMIT, -1)
+        self.assertEqual(settings.get_automod_long_message_limit(1), 1000)
+        # 境界値は有効
+        settings.set_value(1, settings.AUTOMOD_LONG_MESSAGE_LIMIT, 4000)
+        self.assertEqual(settings.get_automod_long_message_limit(1), 4000)
+
 
 class TestAutomodEditCheck(unittest.TestCase):
     def test_unchanged_content_skipped(self):

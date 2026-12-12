@@ -23,6 +23,7 @@ AUTOMOD_LOG_CHANNEL_ID = "automod_log_channel_id"
 AUTOMOD_ANNOUNCE_CHANNEL_ID = "automod_announce_channel_id"
 AUTOMOD_ANNOUNCE_MIN = "automod_announce_min"
 AUTOMOD_MENTION_LIMIT = "automod_mention_limit"
+AUTOMOD_LONG_MESSAGE_LIMIT = "automod_long_message_limit"
 AUTOMOD_INVITES_ENABLED = "automod_invites_enabled"
 AUTOMOD_LINK_RESTRICT_DAYS = "automod_link_restrict_days"
 AUTOMOD_EXEMPT_CHANNEL_IDS = "automod_exempt_channel_ids"
@@ -70,6 +71,8 @@ AUTOMOD_ANNOUNCE_MIN_LEVELS = ("warn", "timeout", "kick", "ban")
 DEFAULT_AUTOMOD_ANNOUNCE_MIN = "timeout"
 DEFAULT_AUTOMOD_MENTION_LIMIT = 5
 MENTION_LIMIT_HARD_MAX = 50
+DEFAULT_AUTOMOD_LONG_MESSAGE_LIMIT = 1000
+LONG_MESSAGE_LIMIT_HARD_MAX = 4000
 DEFAULT_AUTOMOD_LINK_RESTRICT_DAYS = 7
 LINK_RESTRICT_DAYS_HARD_MAX = 90
 
@@ -219,6 +222,18 @@ def get_automod_mention_limit(guild_id: int) -> int:
     )
     if not (0 <= value <= MENTION_LIMIT_HARD_MAX):
         return DEFAULT_AUTOMOD_MENTION_LIMIT
+    return value
+
+
+def get_automod_long_message_limit(guild_id: int) -> int:
+    """長文投稿の文字数上限 (0 で検知無効、範囲外はデフォルト)。"""
+    value = _get_int(
+        guild_id,
+        AUTOMOD_LONG_MESSAGE_LIMIT,
+        DEFAULT_AUTOMOD_LONG_MESSAGE_LIMIT,
+    )
+    if not (0 <= value <= LONG_MESSAGE_LIMIT_HARD_MAX):
+        return DEFAULT_AUTOMOD_LONG_MESSAGE_LIMIT
     return value
 
 
