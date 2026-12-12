@@ -4,6 +4,7 @@
   - NG ワード (ギルドごとのリスト、正規化して部分一致)
   - スパム (短時間の連投 / 同一内容の繰り返し、判定はメモリ上のみ)
   - メンション乱用 (ユーザー+ロールのメンション数がしきい値以上)
+  - 長文投稿 (文字数が上限を超えた発言、既定1000文字、0で無効化可能)
   - Discord 招待リンク (設定で無効化可能)
   - 新規メンバーのリンク投稿 (参加から設定日数の間は http(s) リンク不可)
 
@@ -50,6 +51,8 @@ TIMEOUT_MINUTES = 10
 
 NGWORD_MAX_LENGTH = 50
 MENTION_LIMIT_MAX = settings.MENTION_LIMIT_HARD_MAX
+LONG_MESSAGE_LIMIT_MAX = settings.LONG_MESSAGE_LIMIT_HARD_MAX
+LONG_MESSAGE_LIMIT_MIN = 100
 LINK_RESTRICT_DAYS_MAX = settings.LINK_RESTRICT_DAYS_HARD_MAX
 
 REASON_LABELS = {
@@ -59,6 +62,7 @@ REASON_LABELS = {
     "mention": "メンション乱用",
     "invite": "招待リンク",
     "new_member_link": "新規メンバーのリンク制限",
+    "long_message": "長文投稿",
 }
 
 PUNISHMENT_LABELS = {
@@ -292,13 +296,16 @@ def link_restriction_violation(content, joined_at, now, days,
 
 
 def content_violation(content, ngwords, mention_total, mention_limit,
-                      invites_enabled, allow_invites=False):
+                      invites_enabled, allow_invites=False,
+                      long_message_limit=0):
     """本文ベースの違反判定。(理由キー, 詳細) か None を返す。
 
     スパム判定はバッファが要るので spam_reason 側で別に行う。
     詳細はログ表示用 (招待リンクはパターン名のみ、URL は含めない)。
     allow_invites が True (宣伝許可チャンネル) の場合は招待リンクだけ
     検知をスキップし、NGワードとメンションは通常どおり判定する。
+    長文判定は最後に行い、より具体的な違反 (NGワード等) を優先する。
+    long_message_limit が 0 の場合は長文検知をしない。
     """
     word = find_ngword(content, ngwords)
     if word is not None:
@@ -309,6 +316,11 @@ def content_violation(content, ngwords, mention_total, mention_limit,
             return "invite", invite
     if mention_limit > 0 and mention_total >= mention_limit:
         return "mention", f"{mention_total}件のメンション"
+    if long_message_limit > 0 and len(content) > long_message_limit:
+        return (
+            "long_message",
+            f"{len(content)}文字（上限{long_message_limit}文字）",
+        )
     return None
 
 
@@ -399,6 +411,9 @@ class AutoModCog(commands.Cog):
             settings.get_automod_mention_limit(guild.id),
             settings.get_automod_invites_enabled(guild.id),
             allow_invites=allow_invites,
+            long_message_limit=settings.get_automod_long_message_limit(
+                guild.id
+            ),
         )
         if violation is None:
             # 新規メンバーのリンク制限 (宣伝許可チャンネルでは検知しない)
@@ -637,6 +652,7 @@ class AutoModCog(commands.Cog):
         guild = interaction.guild
         gid = guild.id
         limit = settings.get_automod_mention_limit(gid)
+        long_limit = settings.get_automod_long_message_limit(gid)
         log_id = settings.get_automod_log_channel_id(gid)
         log_channel = guild.get_channel(log_id) if log_id else None
         announce_id = settings.get_automod_announce_channel_id(gid)
@@ -648,6 +664,8 @@ class AutoModCog(commands.Cog):
             f"状態: {'**有効**' if settings.get_automod_enabled(gid) else '**無効**'}",
             f"NGワード: {len(settings.get_automod_ngwords(gid))} 件",
             f"メンション上限: {limit if limit > 0 else '無効（0）'}",
+            "長文上限: "
+            + (f"上限{long_limit}文字" if long_limit > 0 else "無効（0）"),
             "招待リンク検知: "
             + ("ON" if settings.get_automod_invites_enabled(gid) else "OFF"),
             "新規メンバーのリンク制限: "
@@ -855,6 +873,46 @@ class AutoModCog(commands.Cog):
         await interaction.response.send_message(
             "✅ メンション上限を "
             + (f"{count} 件に設定しました。" if count > 0 else "0（検知無効）にしました。"),
+            ephemeral=True,
+        )
+
+    @automod_group.command(
+        name="long-message",
+        description="長文投稿の文字数上限を設定します（0で検知無効）",
+    )
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.describe(
+        limit=f"違反になる文字数上限（0 または {LONG_MESSAGE_LIMIT_MIN}〜{LONG_MESSAGE_LIMIT_MAX}）"
+    )
+    async def automod_long_message(
+        self, interaction: discord.Interaction, limit: int
+    ):
+        if not self._guard_admin_guild(interaction):
+            await self._reject(interaction)
+            return
+        if not (
+            limit == 0
+            or LONG_MESSAGE_LIMIT_MIN <= limit <= LONG_MESSAGE_LIMIT_MAX
+        ):
+            await reply_error(
+                interaction,
+                "長文上限は 0（検知無効）または "
+                f"{LONG_MESSAGE_LIMIT_MIN} 〜 {LONG_MESSAGE_LIMIT_MAX} "
+                "で指定してください。",
+            )
+            return
+        settings.set_value(
+            interaction.guild.id,
+            settings.AUTOMOD_LONG_MESSAGE_LIMIT,
+            limit,
+        )
+        await interaction.response.send_message(
+            "✅ 長文上限を "
+            + (
+                f"上限{limit}文字に設定しました。"
+                if limit > 0
+                else "0（検知無効）にしました。"
+            ),
             ephemeral=True,
         )
 
