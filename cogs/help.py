@@ -51,6 +51,7 @@ class HelpCog(commands.Cog):
                     "**/level set-role / remove-role**: レベル到達で付与するロール（種別で発言/VCを個別に設定）。\n"
                     "**/level give-xp / reset**: メンバーのXP調整とリセット。\n"
                     "**/purge**: 直近のメッセージを一括削除（メッセージ管理権限、ピン留めは対象外）。\n"
+                    "**/mod warn / timeout / kick / ban / unban**: 手動処罰（各権限が必要。自動処罰と違反履歴・ログ・お知らせを共有）。\n"
                     "**/automod announce-***: 処罰のお知らせ先・対象レベルを設定。"
                 ),
                 inline=False,

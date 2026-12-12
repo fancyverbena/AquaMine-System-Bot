@@ -22,7 +22,14 @@
 固定デザインの Embed でお知らせも投稿できる。既定ではタイムアウト以上の
 処罰だけを対象にする。
 
-既定では無効。設定を済ませてから /automod toggle で有効化する。
+モデレーターが手動で処罰する /mod コマンド (warn / timeout / kick / ban /
+unban) もこの cog にある。手動処罰は自動処罰と同じ違反履歴テーブルに
+記録されるため、/automod history に表示され、自動処罰のエスカレーション
+回数にも数えられる。ログ・お知らせ・DM も同じ経路を使う。
+
+自動モデレーション自体は既定では無効。設定を済ませてから
+/automod toggle で有効化する (/mod は自動モデレーションの有効/無効に
+かかわらず使える)。
 """
 import datetime
 import re
@@ -34,7 +41,8 @@ from discord.ext import commands
 
 from app import settings
 from app.db import db
-from app.ui import COLOR_DANGER, COLOR_WARN, reply_error
+from app.ui import COLOR_DANGER, COLOR_SUCCESS, COLOR_WARN, reply_error
+from cogs.giveaway import parse_duration
 from cogs.leveling import content_hash, normalize_content
 
 # スパム判定のパラメータ (バッファはメモリ上のみ、再起動で消える)
@@ -63,7 +71,23 @@ REASON_LABELS = {
     "invite": "招待リンク",
     "new_member_link": "新規メンバーのリンク制限",
     "long_message": "長文投稿",
+    "manual_warn": "手動警告",
+    "manual_timeout": "手動タイムアウト",
+    "manual_kick": "手動キック",
+    "manual_ban": "手動BAN",
 }
+
+# 手動処罰 (/mod) のパラメータ
+MANUAL_REASON_KEYS = {
+    "warn": "manual_warn",
+    "timeout": "manual_timeout",
+    "kick": "manual_kick",
+    "ban": "manual_ban",
+}
+MOD_REASON_MAX_LENGTH = 200
+MOD_TIMEOUT_MIN_SECONDS = 60  # 1分
+MOD_TIMEOUT_MAX_SECONDS = 28 * 24 * 3600  # Discord のタイムアウト上限 28日
+MOD_BAN_DELETE_DAYS_MAX = 7
 
 PUNISHMENT_LABELS = {
     "warn": "警告",
@@ -143,6 +167,119 @@ def effective_punishment(punishment, privileged) -> str:
     return "warn" if privileged else punishment
 
 
+def manual_target_error(
+    executor_id,
+    target_id,
+    bot_id,
+    owner_id,
+    executor_top_role_position,
+    target_top_role_position,
+):
+    """手動処罰の対象として問題があればエラーメッセージを返す純粋関数。
+
+    自分自身・Bot・サーバーオーナーは対象にできない。実行者と同等
+    以上のロールを持つメンバーも対象にできないが、実行者がサーバー
+    オーナーの場合はロール階層チェックを免除する。問題なければ None。
+    """
+    if target_id == executor_id:
+        return "自分自身を処罰することはできません。"
+    if target_id == bot_id:
+        return "Bot を処罰することはできません。"
+    if target_id == owner_id:
+        return "サーバーオーナーを処罰することはできません。"
+    if executor_id == owner_id:
+        return None
+    if target_top_role_position >= executor_top_role_position:
+        return "自分と同等以上のロールを持つメンバーは処罰できません。"
+    return None
+
+
+def validate_mod_timeout_seconds(seconds):
+    """手動タイムアウトの期間 (秒) を検証する純粋関数。
+
+    seconds は parse_duration の戻り値 (解釈できなければ None)。
+    Discord の仕様に合わせ 1分〜28日だけを受け付ける。問題なければ
+    None、あればエラーメッセージを返す。
+    """
+    if seconds is None:
+        return (
+            "期間は `10m` `2h` `1d` のような形式（1分〜28日）で"
+            "指定してください。"
+        )
+    if seconds < MOD_TIMEOUT_MIN_SECONDS:
+        return "タイムアウト期間は1分以上で指定してください。"
+    if seconds > MOD_TIMEOUT_MAX_SECONDS:
+        return "タイムアウト期間は最大28日までです。"
+    return None
+
+
+def parse_mod_reason(reason):
+    """手動処罰の理由テキストを整える純粋関数。
+
+    (詳細テキスト, エラーメッセージ) のタプルを返す。未指定・空白のみ
+    の場合は詳細が「理由未指定」になる。上限文字数を超えたら
+    詳細が None でエラーメッセージが返る。
+    """
+    text = (reason or "").strip()
+    if not text:
+        return "理由未指定", None
+    if len(text) > MOD_REASON_MAX_LENGTH:
+        return None, (
+            f"理由は {MOD_REASON_MAX_LENGTH} 文字以内で指定してください。"
+        )
+    return text, None
+
+
+def format_duration_ja(seconds) -> str:
+    """秒数を「2時間」「1時間30分」「3日」のような日本語表記にする。"""
+    seconds = int(seconds)
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}日")
+    if hours:
+        parts.append(f"{hours}時間")
+    if minutes:
+        parts.append(f"{minutes}分")
+    if seconds or not parts:
+        parts.append(f"{seconds}秒")
+    return "".join(parts)
+
+
+def manual_punishment_label(punishment, duration_seconds=None) -> str:
+    """手動処罰の表示ラベル。タイムアウトは実際の期間を含める。
+
+    PUNISHMENT_LABELS のタイムアウトは自動処罰の固定10分を前提に
+    しているため、手動タイムアウトでは指定期間で言い換える。
+    """
+    if punishment == "timeout" and duration_seconds is not None:
+        return f"タイムアウト（{format_duration_ja(duration_seconds)}）"
+    return PUNISHMENT_LABELS.get(punishment, str(punishment))
+
+
+_USER_ID_RE = re.compile(r"^<@!?([0-9]+)>$")
+
+
+def parse_user_id(text):
+    """ユーザーID文字列を int にする純粋関数。解釈できなければ None。
+
+    数字だけの文字列と、メンション形式 (<@123> / <@!123>) を受け付ける。
+    BAN 解除のように対象がサーバーメンバーでない場合に使う。
+    """
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    match = _USER_ID_RE.fullmatch(stripped)
+    if match is not None:
+        stripped = match.group(1)
+    if not stripped.isdigit():
+        return None
+    user_id = int(stripped)
+    return user_id if user_id > 0 else None
+
+
 def announce_embed_spec(
     member_mention,
     member_name,
@@ -151,6 +288,8 @@ def announce_embed_spec(
     reason,
     detail,
     count,
+    actor="システム / AutoMod",
+    punishment_label=None,
 ) -> dict:
     """処罰お知らせ Embed の内容を決める純粋関数。
 
@@ -158,6 +297,11 @@ def announce_embed_spec(
     フィールド (名前、値、inline の順序)・フッターをそのまま
     テストできるようにする。理由の詳細はコードブロックを使わず、
     理由ラベルの後ろに括弧で続ける通常テキストにする。
+
+    actor は「発動」欄の表示で、自動処罰のデフォルトは
+    「システム / AutoMod」。手動処罰では実行者を表示する。
+    punishment_label を渡すと「処罰」欄の文言を差し替える
+    (手動タイムアウトの実際の期間表示用)。
     """
     reason_text = REASON_LABELS.get(reason, str(reason))
     if detail:
@@ -174,12 +318,13 @@ def announce_embed_spec(
             ),
             (
                 "処罰",
-                PUNISHMENT_LABELS.get(punishment, str(punishment)),
+                punishment_label
+                or PUNISHMENT_LABELS.get(punishment, str(punishment)),
                 False,
             ),
             ("理由", reason_text, False),
             ("違反回数（直近30日）", f"{count} 回", True),
-            ("発動", "システム / AutoMod", True),
+            ("発動", actor, True),
         ],
         "footer": ANNOUNCE_FOOTER,
     }
@@ -475,9 +620,23 @@ class AutoModCog(commands.Cog):
         except (discord.Forbidden, discord.NotFound, discord.HTTPException):
             pass
 
-    async def _apply_punishment(self, member: discord.Member, reason: str,
-                                punishment: str):
-        """処罰を実行し (適用できたか, 備考) を返す。失敗しても例外を出さない。"""
+    async def _apply_punishment(
+        self,
+        member: discord.Member,
+        reason: str,
+        punishment: str,
+        *,
+        duration_seconds=None,
+        delete_message_seconds=0,
+        audit_reason=None,
+    ):
+        """処罰を実行し (適用できたか, 備考) を返す。失敗しても例外を出さない。
+
+        duration_seconds は手動タイムアウトの期間指定用で、省略時は
+        自動処罰の固定 TIMEOUT_MINUTES 分。delete_message_seconds は
+        手動 BAN のメッセージ削除範囲用。audit_reason 省略時は自動処罰
+        として監査ログに残す。
+        """
         if punishment == "warn":
             # 警告は DM とログ通知そのものが処罰の実体
             return True, None
@@ -487,25 +646,49 @@ class AutoModCog(commands.Cog):
         me = guild.me
         if me is not None and member.top_role >= me.top_role:
             return False, "Bot と同等以上のロールを持つため処罰できません"
-        audit_reason = f"自動処罰: {REASON_LABELS.get(reason, reason)}"
+        if audit_reason is None:
+            audit_reason = f"自動処罰: {REASON_LABELS.get(reason, reason)}"
         try:
             if punishment == "timeout":
-                await member.timeout(
-                    datetime.timedelta(minutes=TIMEOUT_MINUTES),
-                    reason=audit_reason,
-                )
+                if duration_seconds is not None:
+                    duration = datetime.timedelta(seconds=duration_seconds)
+                else:
+                    duration = datetime.timedelta(minutes=TIMEOUT_MINUTES)
+                await member.timeout(duration, reason=audit_reason)
             elif punishment == "kick":
                 await member.kick(reason=audit_reason)
             elif punishment == "ban":
-                await member.ban(reason=audit_reason, delete_message_seconds=0)
+                await member.ban(
+                    reason=audit_reason,
+                    delete_message_seconds=delete_message_seconds,
+                )
         except discord.Forbidden:
             return False, "Bot の権限が不足しています"
         except discord.HTTPException as e:
             return False, f"処罰の適用に失敗しました ({e})"
         return True, None
 
-    async def _send_log(self, guild, member, reason, detail, punishment,
-                        count, applied, note):
+    async def _send_log(
+        self,
+        guild,
+        member,
+        reason,
+        detail,
+        punishment,
+        count,
+        applied,
+        note,
+        *,
+        title="🛡️ 自動処罰",
+        actor=None,
+        punishment_label=None,
+    ):
+        """処罰ログ Embed を送る。手動処罰では title と actor を差し替える。
+
+        デフォルト引数のままなら自動処罰の従来出力と完全に同じになる。
+        actor (実行者メンバー) を渡すと「実行者」欄が追加される。
+        punishment_label は手動タイムアウトの実際の期間表示用。
+        """
         channel_id = settings.get_automod_log_channel_id(guild.id)
         if not channel_id:
             return
@@ -513,19 +696,28 @@ class AutoModCog(commands.Cog):
         if not isinstance(channel, discord.TextChannel):
             return
         embed = discord.Embed(
-            title="🛡️ 自動処罰",
+            title=title,
             color=COLOR_DANGER if applied else COLOR_WARN,
         )
         embed.add_field(
             name="対象", value=f"{member.mention} ({member})", inline=False
         )
+        if actor is not None:
+            embed.add_field(
+                name="実行者",
+                value=f"{actor.mention} ({actor})",
+                inline=False,
+            )
         embed.add_field(
             name="理由", value=REASON_LABELS.get(reason, reason), inline=True
         )
         embed.add_field(name="詳細", value=detail or "-", inline=True)
         embed.add_field(
             name="処罰",
-            value=PUNISHMENT_LABELS.get(punishment, punishment)
+            value=(
+                punishment_label
+                or PUNISHMENT_LABELS.get(punishment, punishment)
+            )
             + ("" if applied else "（失敗）"),
             inline=True,
         )
@@ -541,13 +733,23 @@ class AutoModCog(commands.Cog):
             pass
 
     async def _send_announce(
-        self, guild, member, reason, detail, punishment, count, applied
+        self,
+        guild,
+        member,
+        reason,
+        detail,
+        punishment,
+        count,
+        applied,
+        *,
+        actor="システム / AutoMod",
+        punishment_label=None,
     ):
         """処罰ログとは別の専用チャンネルへ、公開用のお知らせを投稿する。
 
         処罰を実際に適用できた場合だけ投稿し、失敗した処罰は知らせない。
         設定した下限未満の処罰や、送信先が未設定・解決できない場合は
-        何もしない。
+        何もしない。actor と punishment_label は手動処罰の表示差し替え用。
         """
         if not applied:
             return
@@ -569,6 +771,8 @@ class AutoModCog(commands.Cog):
             reason,
             detail,
             count,
+            actor=actor,
+            punishment_label=punishment_label,
         )
         embed = discord.Embed(
             title=spec["title"], color=spec["color"]
@@ -585,10 +789,28 @@ class AutoModCog(commands.Cog):
         except discord.HTTPException:
             pass
 
-    async def _send_dm(self, guild, member, reason, detail, punishment):
+    async def _send_dm(
+        self,
+        guild,
+        member,
+        reason,
+        detail,
+        punishment,
+        *,
+        manual=False,
+        punishment_label=None,
+    ):
+        """対象者へ処罰の DM を送る。手動処罰では文言を差し替える。
+
+        デフォルト引数のままなら自動処罰の従来文面と完全に同じになる。
+        """
+        label = punishment_label or PUNISHMENT_LABELS.get(
+            punishment, punishment
+        )
+        source = "モデレーターにより" if manual else "自動モデレーションにより"
         text = (
-            f"⚠️ {guild.name} で自動モデレーションにより "
-            f"**{PUNISHMENT_LABELS.get(punishment, punishment)}** "
+            f"⚠️ {guild.name} で{source} "
+            f"**{label}** "
             "の処罰を受けました。\n"
             f"理由: {REASON_LABELS.get(reason, reason)}"
         )
@@ -1073,6 +1295,306 @@ class AutoModCog(commands.Cog):
             f"（{removed} 件削除）。",
             ephemeral=True,
         )
+
+    # ---------- /mod グループ (手動モデレーション) ----------
+    # 自動処罰と同じ違反履歴・ログ・お知らせ・DM の経路を使う。
+    # 必要な権限は Discord 標準に合わせ、コマンドごとに異なる。
+
+    mod_group = app_commands.Group(
+        name="mod",
+        description="手動モデレーション（警告・タイムアウト・キック・BAN）",
+    )
+
+    async def _manual_punish(
+        self,
+        interaction: discord.Interaction,
+        member: discord.Member,
+        punishment: str,
+        reason,
+        *,
+        duration_seconds=None,
+        delete_message_days=0,
+    ):
+        """手動処罰の共通処理: 検証 → 記録 → 適用 → ログ/お知らせ/DM。
+
+        検証 (対象・理由) に失敗した場合は記録せずエラーだけ返す。
+        適用に失敗した場合 (Bot の権限・ロール階層不足など) は自動処罰
+        と同じく違反履歴と失敗ログが残り、お知らせと DM は送らない。
+        特権メンバーでも警告への上限化はせず、ロール階層だけが制限になる。
+        """
+        guild = interaction.guild
+        executor = interaction.user
+        if guild is None or not isinstance(executor, discord.Member):
+            await reply_error(
+                interaction, "このコマンドはサーバー内でのみ使えます。"
+            )
+            return
+        detail, error = parse_mod_reason(reason)
+        if error is not None:
+            await reply_error(interaction, error)
+            return
+        error = manual_target_error(
+            executor.id,
+            member.id,
+            self.bot.user.id if self.bot.user is not None else 0,
+            guild.owner_id,
+            executor.top_role.position,
+            member.top_role.position,
+        )
+        if error is not None:
+            await reply_error(interaction, error)
+            return
+
+        reason_key = MANUAL_REASON_KEYS[punishment]
+        label = manual_punishment_label(punishment, duration_seconds)
+        now = time.time()
+        count = (
+            db.count_infractions(
+                guild.id, member.id, now - INFRACTION_WINDOW_SECONDS
+            )
+            + 1
+        )
+        db.add_infraction(
+            guild.id, member.id, reason_key, detail, punishment, now
+        )
+        applied, note = await self._apply_punishment(
+            member,
+            reason_key,
+            punishment,
+            duration_seconds=duration_seconds,
+            delete_message_seconds=delete_message_days * 86400,
+            audit_reason=f"手動処罰: {detail}",
+        )
+        await self._send_log(
+            guild,
+            member,
+            reason_key,
+            detail,
+            punishment,
+            count,
+            applied,
+            note,
+            title="🛡️ 手動処罰",
+            actor=executor,
+            punishment_label=label,
+        )
+        await self._send_announce(
+            guild,
+            member,
+            reason_key,
+            detail,
+            punishment,
+            count,
+            applied,
+            actor=f"{executor.mention}（手動）",
+            punishment_label=label,
+        )
+        if applied:
+            await self._send_dm(
+                guild,
+                member,
+                reason_key,
+                detail,
+                punishment,
+                manual=True,
+                punishment_label=label,
+            )
+            await interaction.response.send_message(
+                f"✅ {member.mention} に **{label}** を適用しました"
+                f"（直近30日の違反: {count} 件）。",
+                ephemeral=True,
+            )
+        else:
+            await reply_error(
+                interaction,
+                f"{member.mention} への **{label}** の適用に失敗しました"
+                f"（{note}）。違反履歴には記録済みです。",
+            )
+
+    @mod_group.command(
+        name="warn", description="メンバーに手動で警告を出します"
+    )
+    @app_commands.default_permissions(moderate_members=True)
+    @app_commands.checks.has_permissions(moderate_members=True)
+    @app_commands.describe(
+        member="対象メンバー",
+        reason=f"警告の理由（任意、{MOD_REASON_MAX_LENGTH}文字まで）",
+    )
+    async def mod_warn(
+        self,
+        interaction: discord.Interaction,
+        member: discord.Member,
+        reason: str = None,
+    ):
+        await self._manual_punish(interaction, member, "warn", reason)
+
+    @mod_group.command(
+        name="timeout", description="メンバーを手動でタイムアウトします"
+    )
+    @app_commands.default_permissions(moderate_members=True)
+    @app_commands.checks.has_permissions(moderate_members=True)
+    @app_commands.describe(
+        member="対象メンバー",
+        duration="期間（例: 10m / 2h / 1d、1分〜28日）",
+        reason=f"タイムアウトの理由（任意、{MOD_REASON_MAX_LENGTH}文字まで）",
+    )
+    async def mod_timeout(
+        self,
+        interaction: discord.Interaction,
+        member: discord.Member,
+        duration: str,
+        reason: str = None,
+    ):
+        seconds = parse_duration(duration)
+        error = validate_mod_timeout_seconds(seconds)
+        if error is not None:
+            await reply_error(interaction, error)
+            return
+        await self._manual_punish(
+            interaction, member, "timeout", reason, duration_seconds=seconds
+        )
+
+    @mod_group.command(
+        name="kick", description="メンバーを手動でキックします"
+    )
+    @app_commands.default_permissions(kick_members=True)
+    @app_commands.checks.has_permissions(kick_members=True)
+    @app_commands.describe(
+        member="対象メンバー",
+        reason=f"キックの理由（任意、{MOD_REASON_MAX_LENGTH}文字まで）",
+    )
+    async def mod_kick(
+        self,
+        interaction: discord.Interaction,
+        member: discord.Member,
+        reason: str = None,
+    ):
+        await self._manual_punish(interaction, member, "kick", reason)
+
+    @mod_group.command(name="ban", description="メンバーを手動でBANします")
+    @app_commands.default_permissions(ban_members=True)
+    @app_commands.checks.has_permissions(ban_members=True)
+    @app_commands.describe(
+        member="対象メンバー",
+        reason=f"BANの理由（任意、{MOD_REASON_MAX_LENGTH}文字まで）",
+        delete_days=f"過去メッセージの削除日数（0〜{MOD_BAN_DELETE_DAYS_MAX}、既定0）",
+    )
+    async def mod_ban(
+        self,
+        interaction: discord.Interaction,
+        member: discord.Member,
+        reason: str = None,
+        delete_days: int = 0,
+    ):
+        if not (0 <= delete_days <= MOD_BAN_DELETE_DAYS_MAX):
+            await reply_error(
+                interaction,
+                "メッセージ削除日数は 0 〜 "
+                f"{MOD_BAN_DELETE_DAYS_MAX} で指定してください。",
+            )
+            return
+        await self._manual_punish(
+            interaction,
+            member,
+            "ban",
+            reason,
+            delete_message_days=delete_days,
+        )
+
+    @mod_group.command(
+        name="unban", description="BANを解除します（ユーザーID指定）"
+    )
+    @app_commands.default_permissions(ban_members=True)
+    @app_commands.checks.has_permissions(ban_members=True)
+    @app_commands.describe(
+        user_id="BAN解除するユーザーのID",
+        reason=f"BAN解除の理由（任意、{MOD_REASON_MAX_LENGTH}文字まで）",
+    )
+    async def mod_unban(
+        self,
+        interaction: discord.Interaction,
+        user_id: str,
+        reason: str = None,
+    ):
+        guild = interaction.guild
+        executor = interaction.user
+        if guild is None or not isinstance(executor, discord.Member):
+            await reply_error(
+                interaction, "このコマンドはサーバー内でのみ使えます。"
+            )
+            return
+        detail, error = parse_mod_reason(reason)
+        if error is not None:
+            await reply_error(interaction, error)
+            return
+        target_id = parse_user_id(user_id)
+        if target_id is None:
+            await reply_error(
+                interaction, "ユーザーIDの形式が正しくありません。"
+            )
+            return
+        try:
+            ban_entry = await guild.fetch_ban(discord.Object(id=target_id))
+        except discord.NotFound:
+            await reply_error(
+                interaction,
+                f"ID {target_id} のユーザーはBANされていません。",
+            )
+            return
+        except discord.Forbidden:
+            await reply_error(
+                interaction,
+                "Bot にBAN権限がないため、BAN状態を確認できませんでした。",
+            )
+            return
+        except discord.HTTPException as e:
+            await reply_error(
+                interaction, f"BAN状態の確認に失敗しました（{e}）。"
+            )
+            return
+        user = ban_entry.user
+        try:
+            await guild.unban(user, reason=f"手動BAN解除: {detail}")
+        except discord.Forbidden:
+            await reply_error(
+                interaction,
+                "Bot にBAN権限がないため、BANを解除できませんでした。",
+            )
+            return
+        except discord.HTTPException as e:
+            await reply_error(interaction, f"BAN解除に失敗しました（{e}）。")
+            return
+        await self._send_unban_log(guild, user, executor, detail)
+        await interaction.response.send_message(
+            f"✅ {user}（ID: {target_id}）のBANを解除しました。",
+            ephemeral=True,
+        )
+
+    async def _send_unban_log(self, guild, user, executor, detail):
+        """BAN解除を処罰ログチャンネルへ記録する (違反履歴には残さない)。"""
+        channel_id = settings.get_automod_log_channel_id(guild.id)
+        if not channel_id:
+            return
+        channel = guild.get_channel(channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return
+        embed = discord.Embed(title="🛡️ BAN解除", color=COLOR_SUCCESS)
+        embed.add_field(
+            name="対象",
+            value=f"{user.mention} ({user})\nID: {user.id}",
+            inline=False,
+        )
+        embed.add_field(
+            name="実行者",
+            value=f"{executor.mention} ({executor})",
+            inline=False,
+        )
+        embed.add_field(name="理由", value=detail, inline=False)
+        embed.timestamp = discord.utils.utcnow()
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException:
+            pass
 
 
 async def setup(bot: commands.Bot):
