@@ -26,6 +26,7 @@ from cogs.automod import (  # noqa: E402
     announce_embed_spec,
     contains_link,
     content_violation,
+    edit_needs_check,
     effective_punishment,
     find_invite,
     find_ngword,
@@ -505,6 +506,22 @@ class TestAutomodContentViolation(unittest.TestCase):
     def test_ngword_priority(self):
         result = content_violation("バカ discord.gg/abc", ["バカ"], 0, 5, True)
         self.assertEqual(result, ("ngword", "バカ"))
+
+
+class TestAutomodEditCheck(unittest.TestCase):
+    def test_unchanged_content_skipped(self):
+        # Embed 展開など本文不変の更新は再判定しない
+        self.assertFalse(edit_needs_check("こんにちは", "こんにちは"))
+        self.assertFalse(edit_needs_check("", ""))
+        self.assertFalse(edit_needs_check(None, ""))
+        self.assertFalse(edit_needs_check(None, None))
+
+    def test_changed_content_checked(self):
+        # クリーンな発言を後から書き換えたら再判定する
+        self.assertTrue(edit_needs_check("こんにちは", "こんにちは 死ね"))
+        self.assertTrue(edit_needs_check("", "discord.gg/abc"))
+        self.assertTrue(edit_needs_check("死ね", "こんにちは"))
+        self.assertTrue(edit_needs_check(None, "こんにちは"))
 
 
 class TestAutomodAdChannel(unittest.TestCase):

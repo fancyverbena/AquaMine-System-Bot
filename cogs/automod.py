@@ -7,6 +7,10 @@
   - Discord 招待リンク (設定で無効化可能)
   - 新規メンバーのリンク投稿 (参加から設定日数の間は http(s) リンク不可)
 
+新規発言だけでなく、編集された発言も本文が変わっていれば再判定する
+(クリーンな発言を後から NG ワード等に書き換える回避を塞ぐ。ただし編集は
+スパムの連投・繰り返し判定には数えない)。
+
 違反すると違反履歴 (DB) に記録し、通常は発言を削除したうえで、直近30日の
 違反回数に応じて段階的に処罰する: 10回目まで=警告のみ、11回目=タイムアウト10分、
 12回目=キック、13回目以降=BAN。サーバーオーナー・管理者・manage_messages
@@ -308,6 +312,16 @@ def content_violation(content, ngwords, mention_total, mention_limit,
     return None
 
 
+def edit_needs_check(before_content, after_content) -> bool:
+    """編集イベントを検知対象にすべきか判定する純粋関数。
+
+    Embed の展開など本文が変わらない更新では何もしない。本文が
+    変わった編集だけを再判定する (クリーンな発言を後から NG ワード
+    等に書き換える回避を塞ぐ)。
+    """
+    return (before_content or "") != (after_content or "")
+
+
 class AutoModCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -320,6 +334,23 @@ class AutoModCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
+        await self._check_message(message, is_edit=False)
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, before: discord.Message,
+                              after: discord.Message):
+        # Embed の展開など本文不変の更新は対象外。本文が変わった
+        # 編集だけ、新規発言と同じパイプラインで再判定する。
+        if not edit_needs_check(before.content, after.content):
+            return
+        await self._check_message(after, is_edit=True)
+
+    async def _check_message(self, message: discord.Message, is_edit: bool):
+        """発言 (新規・編集共通) の違反判定と処罰を行う。
+
+        is_edit が True の場合は本文ベースの検知のみ行い、スパムの
+        連投・繰り返し判定のバッファには編集を数えない。
+        """
         if message.author.bot or message.guild is None:
             return
         guild = message.guild
@@ -344,12 +375,18 @@ class AutoModCog(commands.Cog):
         now = time.time()
         content = message.content or ""
 
-        # スパムバッファを更新 (ウィンドウ外の古いイベントは捨てる)
+        # スパムバッファを更新 (ウィンドウ外の古いイベントは捨てる)。
+        # 編集は新規投稿ではないのでバッファには数えない。
         key = (guild.id, member.id)
-        buffer = self._spam_buffers.setdefault(key, [])
-        buffer.append((now, content_hash(content)))
-        cutoff = now - BUFFER_WINDOW_SECONDS
-        buffer[:] = [event for event in buffer if event[0] >= cutoff]
+        buffer = (
+            self._spam_buffers.get(key, [])
+            if is_edit
+            else self._spam_buffers.setdefault(key, [])
+        )
+        if not is_edit:
+            buffer.append((now, content_hash(content)))
+            cutoff = now - BUFFER_WINDOW_SECONDS
+            buffer[:] = [event for event in buffer if event[0] >= cutoff]
 
         mention_total = len(message.mentions) + len(message.role_mentions)
         allow_invites = message.channel.id in (
@@ -372,13 +409,16 @@ class AutoModCog(commands.Cog):
                 settings.get_automod_link_restrict_days(guild.id),
                 allow_links=allow_invites,
             )
-        if violation is None:
+        if violation is None and not is_edit:
             reason = spam_reason(buffer, now)
             if reason is not None:
                 violation = (reason, REASON_LABELS[reason])
         if violation is None:
             return
         reason, detail = violation
+        if is_edit:
+            # ログ・DM・履歴で編集経由の違反だと分かるようにする
+            detail = f"{detail}（編集）" if detail else "（編集）"
 
         # バースト抑制: 記録直後は追加記録しない。通常メンバーは削除だけ
         # 行い、特権メンバーは発言を削除しない
