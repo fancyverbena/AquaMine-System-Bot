@@ -1,6 +1,7 @@
 """ルール同意による認証 (verify)。
 
-ルール本文は config/rules.json を表示のたびに読み直す (再起動不要で編集反映)。
+ルール本文は、ギルド独自文が保存されていればそれを、なければ
+config/rules.json を表示のたびに読み直して使う (再起動不要で編集反映)。
 """
 import datetime
 import json
@@ -37,8 +38,23 @@ def load_rules() -> dict:
         return dict(DEFAULT_RULES)
 
 
-def build_rules_text() -> str:
-    """ルールを通常メッセージ (Markdownテキスト) として組み立てる。"""
+def resolve_rules_text(custom, default_text: str) -> str:
+    """独自ルール文が有効ならそれを、なければ共通ルール文を返す。"""
+    if isinstance(custom, str) and custom.strip():
+        return custom.strip()
+    return default_text
+
+
+def normalize_rules_input(raw) -> str | None:
+    """編集モーダルの入力を正規化する。空なら None (= 共通ルールに戻す)。"""
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    return stripped or None
+
+
+def _build_default_rules_text() -> str:
+    """config/rules.json から共通ルールを Markdown テキストに組み立てる。"""
     rules = load_rules()
     lines = []
 
@@ -64,6 +80,12 @@ def build_rules_text() -> str:
         lines.append("-# " + str(rules["footer"]))
 
     return "\n".join(lines).strip()
+
+
+def build_rules_text(guild_id=None) -> str:
+    """表示するルール文。ギルド独自文があれば優先し、なければ共通ルール。"""
+    custom = settings.get(guild_id, settings.RULES_TEXT) if guild_id else None
+    return resolve_rules_text(custom, _build_default_rules_text())
 
 
 def split_message(text: str, limit: int = 2000) -> list:
@@ -96,12 +118,12 @@ def split_message(text: str, limit: int = 2000) -> list:
     return chunks
 
 
-def build_rules_panel():
+def build_rules_panel(guild_id=None):
     """(text_chunks, view) を返す。/setup のパネル設置からも使う。
 
     同意ボタンは最後のチャンクに付ける。
     """
-    return split_message(build_rules_text()), AgreeView()
+    return split_message(build_rules_text(guild_id)), AgreeView()
 
 
 class AgreeView(discord.ui.View):

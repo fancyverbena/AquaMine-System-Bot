@@ -32,8 +32,13 @@ def build_setup_embed(guild: discord.Guild) -> discord.Embed:
         channel = guild.get_channel(int(channel_id)) if channel_id else None
         return channel.mention if channel else "未設定"
 
+    rules_text_label = (
+        "サーバー独自" if settings.get_rules_text(gid) else "共通（デフォルト）"
+    )
+
     lines = [
         f"{_mark(bool(verified_id))} **認証ロール**: {role_text(verified_id)}",
+        f"✅ **ルール文**: {rules_text_label}",
         f"{_mark(bool(support_id))} **サポートロール**: {role_text(support_id)}",
         f"{_mark(bool(category_id))} **チケットカテゴリ**: {channel_text(category_id)}",
         f"{_mark(bool(log_id))} **ログチャンネル**: {channel_text(log_id)}",
@@ -85,6 +90,37 @@ class AutoCloseModal(discord.ui.Modal, title="自動クローズ設定"):
         await interaction.response.send_message(
             "✅ 自動クローズを "
             + (f"{value} 時間に設定しました。" if value > 0 else "無効にしました。"),
+            ephemeral=True,
+        )
+        await self.view_ref.refresh_panel()
+
+
+class RulesTextModal(discord.ui.Modal, title="ルール文を編集"):
+    def __init__(self, view: "SetupView", initial_text: str):
+        super().__init__()
+        self.view_ref = view
+        self.text = discord.ui.TextInput(
+            label="ルール文（Markdown可）",
+            style=discord.TextStyle.paragraph,
+            placeholder="空欄で送信すると共通ルールに戻ります",
+            required=False,
+            max_length=4000,
+            default=initial_text[:4000],
+        )
+        self.add_item(self.text)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        from .verify import normalize_rules_input
+
+        normalized = normalize_rules_input(self.text.value)
+        # None 保存 = 未設定扱い (共通ルールに戻る)
+        settings.set_value(interaction.guild_id, settings.RULES_TEXT, normalized)
+        await interaction.response.send_message(
+            "✅ ルール文をこのサーバー独自の文面に保存しました。"
+            "反映するには認証パネルを設置し直してください。"
+            if normalized
+            else "✅ ルール文を共通ルールに戻しました。"
+            "反映するには認証パネルを設置し直してください。",
             ephemeral=True,
         )
         await self.view_ref.refresh_panel()
@@ -193,7 +229,7 @@ class SetupView(discord.ui.View):
             return
         from .verify import build_rules_panel
 
-        chunks, view = build_rules_panel()
+        chunks, view = build_rules_panel(self.guild_id)
         channel = interaction.guild.get_channel(self.channel_id)
         if not isinstance(channel, discord.TextChannel):
             await reply_error(interaction, "設置先のチャンネルが見つかりません。")
@@ -264,6 +300,18 @@ class SetupView(discord.ui.View):
     ):
         await interaction.response.send_modal(AutoCloseModal(self))
 
+    @discord.ui.button(
+        label="ルール文を編集", style=discord.ButtonStyle.secondary, row=4
+    )
+    async def edit_rules_text(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        from .verify import build_rules_text
+
+        # 独自文があればそれを、なければ共通ルールの描画文を編集の土台にする
+        initial = settings.get_rules_text(self.guild_id) or build_rules_text()
+        await interaction.response.send_modal(RulesTextModal(self, initial))
+
 
 class AdminCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -312,6 +360,10 @@ class AdminCog(commands.Cog):
 
         embed = discord.Embed(title="⚙️ 現在の設定", color=COLOR_PRIMARY)
         embed.add_field(name="認証ロール", value=role_text(settings.VERIFIED_ROLE_ID))
+        embed.add_field(
+            name="ルール文",
+            value="サーバー独自" if settings.get_rules_text(gid) else "共通（デフォルト）",
+        )
         embed.add_field(name="サポートロール", value=role_text(settings.SUPPORT_ROLE_ID))
         embed.add_field(
             name="チケットカテゴリ", value=channel_text(settings.TICKET_CATEGORY_ID)
