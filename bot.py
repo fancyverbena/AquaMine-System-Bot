@@ -12,6 +12,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from app import config
+from app.sync import sync_commands
 
 
 class Bot(commands.Bot):
@@ -58,34 +59,9 @@ class Bot(commands.Bot):
         ):
             await self.load_extension(extension)
 
-        synced = None
-        if config.GUILD_IDS:
-            # 指定された各ギルドへ即時同期する。1つ失敗しても他は続行する
-            # (Bot がそのサーバーに入っていない場合など)。
-            for guild_id in config.GUILD_IDS:
-                guild = discord.Object(id=guild_id)
-                try:
-                    self.tree.copy_global_to(guild=guild)
-                    synced = await self.tree.sync(guild=guild)
-                except (
-                    discord.HTTPException,
-                    app_commands.CommandLimitReached,
-                ) as error:
-                    print(
-                        f"⚠️ ギルド {guild_id} へのコマンド同期に失敗しました: {error}"
-                    )
-                    continue
-                print(f"✅ コマンドをギルド {guild_id} に同期しました。")
-        elif config.GUILD_SYNC_CONFIGURED:
-            # 設定ミスで全サーバーにコマンドが公開される事故を防ぐため、
-            # グローバル同期にはフォールバックせず、同期自体を行わない。
-            print(
-                "⚠️ GUILD_IDS / GUILD_ID に有効なギルドIDがありません。"
-                "設定を確認してください。コマンド同期は行いません。"
-            )
-        else:
-            synced = await self.tree.sync()
-            print("✅ コマンドをグローバルに同期しました。")
+        synced = await sync_commands(
+            self.tree, config.GUILD_IDS, config.GUILD_SYNC_CONFIGURED
+        )
         if synced is not None:
             print(f"📋 登録コマンド: {[cmd.name for cmd in synced]}")
         else:
