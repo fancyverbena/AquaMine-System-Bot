@@ -12,9 +12,10 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 def parse_guild_ids(raw_ids: str | None, raw_id: str | None) -> list[int]:
-    """GUILD_IDS (カンマ区切り) と GUILD_ID (単一・従来互換) からギルドID一覧を作る。
+    """GUILD_IDS と GUILD_ID (従来互換) からギルドID一覧を作る。
 
-    GUILD_IDS の要素を先に、GUILD_ID を後に並べ、重複は除去して出現順を保つ。
+    どちらもカンマ区切りで複数指定できる。GUILD_IDS の要素を先に、
+    GUILD_ID の要素を後に並べ、重複は除去して出現順を保つ。
     空要素は無視し、数字でない要素は警告を出してスキップする (例外は投げない)。
     """
     guild_ids: list[int] = []
@@ -37,12 +38,14 @@ def parse_guild_ids(raw_ids: str | None, raw_id: str | None) -> list[int]:
         for part in raw_ids.split(","):
             add(part, "GUILD_IDS")
     if raw_id:
-        add(raw_id, "GUILD_ID")
+        for part in raw_id.split(","):
+            add(part, "GUILD_ID")
     return guild_ids
 
 
-_guild_ids_raw = os.getenv("GUILD_IDS")
-_guild_id_raw = os.getenv("GUILD_ID")
+# 大文字キーを優先し、小文字キーも受け付ける
+_guild_ids_raw = os.getenv("GUILD_IDS") or os.getenv("guild_ids")
+_guild_id_raw = os.getenv("GUILD_ID") or os.getenv("guild_id")
 
 # GUILD_IDS / GUILD_ID のどちらかが設定されているか。
 # 設定されているのに有効なIDが1つもない場合は設定ミスとして扱い、

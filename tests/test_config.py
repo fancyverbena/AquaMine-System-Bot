@@ -37,6 +37,20 @@ class TestParseGuildIds(unittest.TestCase):
     def test_both_merged_ids_first(self):
         self.assertEqual(parse_guild_ids("111,222", "333"), [111, 222, 333])
 
+    def test_guild_id_comma_separated(self):
+        self.assertEqual(parse_guild_ids(None, "111,222"), [111, 222])
+
+    def test_guild_id_comma_separated_whitespace(self):
+        self.assertEqual(parse_guild_ids(None, "111, 222 ,333"), [111, 222, 333])
+
+    def test_both_comma_separated_merged_deduped(self):
+        self.assertEqual(
+            parse_guild_ids("111,222", "222,333"), [111, 222, 333]
+        )
+
+    def test_guild_id_invalid_entries_skipped(self):
+        self.assertEqual(parse_guild_ids(None, "111,abc,222"), [111, 222])
+
 
 if __name__ == "__main__":
     unittest.main()
