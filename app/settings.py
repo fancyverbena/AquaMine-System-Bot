@@ -51,6 +51,7 @@ WEEKLY_RANKING_LAST_WEEK = "weekly_ranking_last_week"
 TEMP_VC_LOBBY_ID = "temp_vc_lobby_id"
 STATS_CHANNEL_ID = "stats_channel_id"
 STATS_LAST_WEEK = "stats_last_week"
+RULES_TEXT = "rules_text"
 
 DEFAULT_AUTO_CLOSE_HOURS = 48
 MAX_AUTO_CLOSE_HOURS = 720
@@ -118,6 +119,14 @@ def get(guild_id: int, key: str, default=None):
 
 def set_value(guild_id: int, key: str, value):
     db.set_setting(guild_id, key, value)
+
+
+def get_rules_text(guild_id: int):
+    """ギルド独自のルール文。未設定 (共通ルール使用) なら None。"""
+    value = get(guild_id, RULES_TEXT, None)
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
 
 
 def get_auto_close_hours(guild_id: int) -> int:

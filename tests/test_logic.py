@@ -795,6 +795,54 @@ class TestRulesText(unittest.TestCase):
             self.assertLessEqual(len(chunk), 2000)
         self.assertEqual("\n".join(chunks), long_text)
 
+    def test_resolve_rules_text_prefers_custom(self):
+        from cogs.verify import resolve_rules_text
+
+        self.assertEqual(resolve_rules_text("独自ルール", "共通"), "独自ルール")
+        self.assertEqual(resolve_rules_text("  独自ルール\n", "共通"), "独自ルール")
+
+    def test_resolve_rules_text_falls_back_to_default(self):
+        from cogs.verify import resolve_rules_text
+
+        self.assertEqual(resolve_rules_text(None, "共通"), "共通")
+        self.assertEqual(resolve_rules_text("", "共通"), "共通")
+        self.assertEqual(resolve_rules_text("  \n ", "共通"), "共通")
+        self.assertEqual(resolve_rules_text(123, "共通"), "共通")
+
+    def test_normalize_rules_input(self):
+        from cogs.verify import normalize_rules_input
+
+        self.assertIsNone(normalize_rules_input(None))
+        self.assertIsNone(normalize_rules_input(""))
+        self.assertIsNone(normalize_rules_input("  \n "))
+        self.assertEqual(normalize_rules_input("  独自ルール\n"), "独自ルール")
+
+    def test_build_rules_text_uses_custom_when_saved(self):
+        from unittest.mock import patch
+
+        from cogs.verify import build_rules_text
+
+        with patch("cogs.verify.settings.get", return_value="# 独自ルール"):
+            self.assertEqual(build_rules_text(guild_id=123), "# 独自ルール")
+
+    def test_build_rules_text_blank_custom_falls_back(self):
+        from unittest.mock import patch
+
+        from cogs.verify import build_rules_text
+
+        with patch("cogs.verify.settings.get", return_value="   "):
+            self.assertTrue(build_rules_text(guild_id=123).startswith("# "))
+
+    def test_get_rules_text_setting(self):
+        from unittest.mock import patch
+
+        with patch("app.settings.get", return_value="独自ルール"):
+            self.assertEqual(settings.get_rules_text(123), "独自ルール")
+        with patch("app.settings.get", return_value="   "):
+            self.assertIsNone(settings.get_rules_text(123))
+        with patch("app.settings.get", return_value=None):
+            self.assertIsNone(settings.get_rules_text(123))
+
 
 class TestRolePanelToggleActions(unittest.TestCase):
     PANEL = [10, 20, 30]
