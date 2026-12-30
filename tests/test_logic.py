@@ -42,6 +42,7 @@ from cogs.automod import (  # noqa: E402
     parse_user_id,
     punishment_for_count,
     should_announce,
+    should_lift_timeout,
     spam_reason,
     validate_mod_timeout_seconds,
 )
@@ -711,6 +712,32 @@ class TestInfractions(unittest.TestCase):
         # 他のユーザー・ギルドには影響しない
         self.assertEqual(self.db.count_infractions(100, 8, 0.0), 1)
         self.assertEqual(self.db.count_infractions(200, 7, 0.0), 1)
+
+    def test_delete_latest_infraction(self):
+        self.db.add_infraction(100, 7, "ngword", "バカ", "warn", 1000.0)
+        self.db.add_infraction(100, 7, "flood", "スパム（連投）", "timeout", 2000.0)
+        self.db.add_infraction(100, 8, "invite", "discord.gg", "warn", 3000.0)
+        self.db.add_infraction(200, 7, "ngword", "バカ", "warn", 3000.0)
+
+        # 最新1件だけ消えて、その内容が返る
+        removed = self.db.delete_latest_infraction(100, 7)
+        self.assertEqual(removed["reason"], "flood")
+        self.assertEqual(removed["detail"], "スパム（連投）")
+        self.assertEqual(removed["punishment"], "timeout")
+        self.assertEqual(removed["created_at"], 2000.0)
+        self.assertEqual(self.db.count_infractions(100, 7, 0.0), 1)
+        # 他のユーザー・ギルドの記録は消えない
+        self.assertEqual(self.db.count_infractions(100, 8, 0.0), 1)
+        self.assertEqual(self.db.count_infractions(200, 7, 0.0), 1)
+
+        # 次に新しい記録が対象になる
+        removed = self.db.delete_latest_infraction(100, 7)
+        self.assertEqual(removed["reason"], "ngword")
+        self.assertEqual(self.db.count_infractions(100, 7, 0.0), 0)
+
+        # 空なら None
+        self.assertIsNone(self.db.delete_latest_infraction(100, 7))
+        self.assertIsNone(self.db.delete_latest_infraction(999, 999))
 
     def test_pre_automod_schema_db_opens(self):
         import sqlite3
@@ -3239,6 +3266,37 @@ class TestManualTargetError(unittest.TestCase):
     def test_owner_executor_still_cannot_target_self_or_bot(self):
         self.assertIsNotNone(self._error(executor_id=1, target_id=1))
         self.assertIsNotNone(self._error(executor_id=1, target_id=99))
+
+
+class TestShouldLiftTimeout(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime.datetime(
+            2026, 12, 31, tzinfo=datetime.timezone.utc
+        )
+        self.future = self.now + datetime.timedelta(minutes=5)
+        self.past = self.now - datetime.timedelta(minutes=5)
+
+    def test_timeout_and_still_timed_out(self):
+        self.assertTrue(
+            should_lift_timeout("timeout", self.future, self.now)
+        )
+
+    def test_non_timeout_punishment(self):
+        for punishment in ("warn", "kick", "ban"):
+            self.assertFalse(
+                should_lift_timeout(punishment, self.future, self.now)
+            )
+
+    def test_not_timed_out(self):
+        self.assertFalse(should_lift_timeout("timeout", None, self.now))
+
+    def test_timeout_already_expired(self):
+        self.assertFalse(
+            should_lift_timeout("timeout", self.past, self.now)
+        )
+        self.assertFalse(
+            should_lift_timeout("timeout", self.now, self.now)
+        )
 
 
 class TestModTimeoutValidation(unittest.TestCase):

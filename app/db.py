@@ -682,6 +682,31 @@ class Database:
             )
             return cursor.rowcount
 
+    def delete_latest_infraction(self, guild_id: int, user_id: int):
+        """最新1件の違反履歴を消し、その行を dict で返す。無ければ None。
+
+        処罰取り消し (/mod pardon) 用。最新の判定は recent_infractions
+        と同じく created_at DESC, id DESC。
+        """
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT id, guild_id, user_id, reason, detail, punishment,
+                       created_at
+                FROM infractions
+                WHERE guild_id = ? AND user_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (guild_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "DELETE FROM infractions WHERE id = ?", (row["id"],)
+            )
+            return dict(row)
+
     def count_infractions_in_range(
         self, guild_id: int, start_ts: float, end_ts: float
     ) -> int:

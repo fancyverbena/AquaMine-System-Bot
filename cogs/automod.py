@@ -23,9 +23,10 @@
 処罰だけを対象にする。
 
 モデレーターが手動で処罰する /mod コマンド (warn / timeout / kick / ban /
-unban) もこの cog にある。手動処罰は自動処罰と同じ違反履歴テーブルに
+unban / pardon) もこの cog にある。手動処罰は自動処罰と同じ違反履歴テーブルに
 記録されるため、/automod history に表示され、自動処罰のエスカレーション
-回数にも数えられる。ログ・お知らせ・DM も同じ経路を使う。
+回数にも数えられる。ログ・お知らせ・DM も同じ経路を使う。pardon は直近の
+処罰1件を取り消す (履歴1件削除と、必要ならタイムアウト解除)。
 
 自動モデレーション自体は既定では無効。設定を済ませてから
 /automod toggle で有効化する (/mod は自動モデレーションの有効/無効に
@@ -228,6 +229,20 @@ def parse_mod_reason(reason):
             f"理由は {MOD_REASON_MAX_LENGTH} 文字以内で指定してください。"
         )
     return text, None
+
+
+def should_lift_timeout(punishment, timed_out_until, now) -> bool:
+    """処罰取り消しでタイムアウト解除も行うべきかの純粋判定。
+
+    取り消した記録がタイムアウトで、対象が現在もタイムアウト中
+    (timed_out_until が now より未来) の場合だけ True を返す。
+    timed_out_until / now は aware datetime を想定する。
+    """
+    if punishment != "timeout":
+        return False
+    if timed_out_until is None:
+        return False
+    return timed_out_until > now
 
 
 def format_duration_ja(seconds) -> str:
@@ -1570,6 +1585,104 @@ class AutoModCog(commands.Cog):
             ephemeral=True,
         )
 
+    @mod_group.command(
+        name="pardon", description="直近の処罰1件を取り消します"
+    )
+    @app_commands.default_permissions(moderate_members=True)
+    @app_commands.checks.has_permissions(moderate_members=True)
+    @app_commands.describe(
+        member="対象メンバー",
+        reason=f"取り消しの理由（任意、{MOD_REASON_MAX_LENGTH}文字まで）",
+    )
+    async def mod_pardon(
+        self,
+        interaction: discord.Interaction,
+        member: discord.Member,
+        reason: str = None,
+    ):
+        """直近の処罰1件を「なかったこと」にする。
+
+        違反履歴の最新1件を削除し、取り消した記録がタイムアウトで
+        対象が現在もタイムアウト中なら解除も行う。キック・BAN の
+        記録は削除のみ (BAN 解除は /mod unban の領分)。お知らせと
+        DM は送らず、処罰ログにだけ残す。
+        """
+        guild = interaction.guild
+        executor = interaction.user
+        if guild is None or not isinstance(executor, discord.Member):
+            await reply_error(
+                interaction, "このコマンドはサーバー内でのみ使えます。"
+            )
+            return
+        detail, error = parse_mod_reason(reason)
+        if error is not None:
+            await reply_error(interaction, error)
+            return
+        error = manual_target_error(
+            executor.id,
+            member.id,
+            self.bot.user.id if self.bot.user is not None else 0,
+            guild.owner_id,
+            executor.top_role.position,
+            member.top_role.position,
+        )
+        if error is not None:
+            await reply_error(interaction, error)
+            return
+        removed = db.delete_latest_infraction(guild.id, member.id)
+        if removed is None:
+            await interaction.response.send_message(
+                f"{member.mention} には取り消せる処罰がありません。",
+                ephemeral=True,
+            )
+            return
+
+        note = None
+        if should_lift_timeout(
+            removed["punishment"],
+            member.timed_out_until,
+            discord.utils.utcnow(),
+        ):
+            try:
+                await member.timeout(
+                    None, reason=f"処罰取り消し: {detail}"
+                )
+                note = "タイムアウトも解除しました。"
+            except (discord.Forbidden, discord.HTTPException):
+                note = (
+                    "⚠️ タイムアウトの解除に失敗しました"
+                    "（Bot の権限・ロール階層を確認してください）。"
+                    "記録の削除は完了しています。"
+                )
+
+        remaining = db.count_infractions(
+            guild.id, member.id, time.time() - INFRACTION_WINDOW_SECONDS
+        )
+        date = datetime.datetime.fromtimestamp(
+            removed["created_at"]
+        ).strftime("%Y-%m-%d %H:%M")
+        reason_label = REASON_LABELS.get(
+            removed["reason"], removed["reason"]
+        )
+        punishment_label = PUNISHMENT_LABELS.get(
+            removed["punishment"], removed["punishment"]
+        )
+        detail_part = (
+            f"（{removed['detail']}）" if removed["detail"] else ""
+        )
+        summary = f"{date} {reason_label}{detail_part} → {punishment_label}"
+        await self._send_pardon_log(
+            guild, member, executor, summary, detail, remaining, note
+        )
+        message = (
+            f"✅ {member.mention} の直近の処罰を取り消しました"
+            f"（{summary}）。"
+        )
+        if note:
+            message += note
+        message += f"直近30日の違反: {remaining} 件。"
+        await interaction.response.send_message(message, ephemeral=True)
+
     async def _send_unban_log(self, guild, user, executor, detail):
         """BAN解除を処罰ログチャンネルへ記録する (違反履歴には残さない)。"""
         channel_id = settings.get_automod_log_channel_id(guild.id)
@@ -1590,6 +1703,47 @@ class AutoModCog(commands.Cog):
             inline=False,
         )
         embed.add_field(name="理由", value=detail, inline=False)
+        embed.timestamp = discord.utils.utcnow()
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException:
+            pass
+
+    async def _send_pardon_log(
+        self, guild, member, executor, summary, detail, remaining, note
+    ):
+        """処罰取り消しを処罰ログチャンネルへ記録する。
+
+        summary は取り消した記録の要約 (日時・理由・処罰)、detail は
+        取り消し理由、remaining は削除後の直近30日の違反回数、note は
+        タイムアウト解除の結果 (無ければ None)。
+        """
+        channel_id = settings.get_automod_log_channel_id(guild.id)
+        if not channel_id:
+            return
+        channel = guild.get_channel(channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return
+        embed = discord.Embed(title="🕊️ 処罰取り消し", color=COLOR_SUCCESS)
+        embed.add_field(
+            name="対象",
+            value=f"{member.mention} ({member})\nID: {member.id}",
+            inline=False,
+        )
+        embed.add_field(
+            name="実行者",
+            value=f"{executor.mention} ({executor})",
+            inline=False,
+        )
+        embed.add_field(
+            name="取り消した処罰", value=summary, inline=False
+        )
+        embed.add_field(name="取り消し理由", value=detail, inline=False)
+        embed.add_field(
+            name="違反回数（直近30日）", value=f"{remaining} 回", inline=True
+        )
+        if note:
+            embed.add_field(name="備考", value=note, inline=False)
         embed.timestamp = discord.utils.utcnow()
         try:
             await channel.send(embed=embed)
